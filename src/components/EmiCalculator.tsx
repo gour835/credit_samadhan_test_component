@@ -1,4 +1,6 @@
+/* eslint-disable no-useless-assignment */
 import { useMemo, useState } from "react";
+import { z } from "zod";
 
 type TenureUnit = "months" | "years";
 
@@ -15,30 +17,98 @@ const formatINR = (value: number) =>
     maximumFractionDigits: 0,
   }).format(Number.isFinite(value) ? Math.round(value) : 0);
 
-function validateInputs(
-  amount: number,
-  rate: number,
-  tenureValue: number,
-  unit: TenureUnit
-): ValidationErrors {
-  const errors: ValidationErrors = {};
+const numberFromInput = (invalidMessage: string) =>
+  z.preprocess(
+    (val) => {
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed === "") return Number.NaN;
+        return Number(trimmed);
+      }
+      return val;
+    },
+    z
+      .number({ invalid_type_error: invalidMessage })
+      .finite({ message: invalidMessage })
+  );
 
-  if (!Number.isFinite(amount) || amount < 10_000 || amount > 50_000_000) {
-    errors.amount = "Enter an amount between ₹10,000 and ₹5,00,00,000.";
+const loanFormSchema = z.discriminatedUnion("tenureUnit", [
+  z.object({
+    tenureUnit: z.literal("months"),
+    amount: numberFromInput("Enter a valid loan amount.").pipe(
+      z
+        .number()
+        .min(10_000, "Enter an amount between ₹10,000 and ₹5,00,00,000.")
+        .max(50_000_000, "Enter an amount between ₹10,000 and ₹5,00,00,000.")
+    ),
+    rate: numberFromInput("Enter a valid interest rate.").pipe(
+      z
+        .number()
+        .min(0, "Enter an annual rate between 0% and 40%.")
+        .max(40, "Enter an annual rate between 0% and 40%.")
+    ),
+    tenure: numberFromInput("Enter a valid tenure in months.").pipe(
+      z
+        .number()
+        .int("Tenure in months must be a whole number.")
+        .min(1, "Enter tenure between 1 and 360 months.")
+        .max(360, "Enter tenure between 1 and 360 months.")
+    ),
+  }),
+  z.object({
+    tenureUnit: z.literal("years"),
+    amount: numberFromInput("Enter a valid loan amount.").pipe(
+      z
+        .number()
+        .min(10_000, "Enter an amount between ₹10,000 and ₹5,00,00,000.")
+        .max(50_000_000, "Enter an amount between ₹10,000 and ₹5,00,00,000.")
+    ),
+    rate: numberFromInput("Enter a valid interest rate.").pipe(
+      z
+        .number()
+        .min(0, "Enter an annual rate between 0% and 40%.")
+        .max(40, "Enter an annual rate between 0% and 40%.")
+    ),
+    tenure: numberFromInput("Enter a valid tenure in years.").pipe(
+      z
+        .number()
+        .min(0.5, "Enter tenure between 0.5 and 30 years.")
+        .max(30, "Enter tenure between 0.5 and 30 years.")
+    ),
+  }),
+]);
+
+type ValidLoanInput = z.infer<typeof loanFormSchema>;
+
+function parseLoanInputs(
+  amountInput: string,
+  rateInput: string,
+  tenureInput: string,
+  tenureUnit: TenureUnit
+): { data: ValidLoanInput | null; errors: ValidationErrors } {
+  const result = loanFormSchema.safeParse({
+    amount: amountInput,
+    rate: rateInput,
+    tenure: tenureInput,
+    tenureUnit,
+  });
+
+  if (result.success) {
+    return { data: result.data, errors: {} };
   }
-  if (!Number.isFinite(rate) || rate < 0 || rate > 40) {
-    errors.rate = "Enter an annual rate between 0% and 40%.";
-  }
-  if (unit === "months") {
-    if (!Number.isInteger(tenureValue) || tenureValue < 1 || tenureValue > 360) {
-      errors.tenure = "Enter tenure between 1 and 360 months.";
+
+  const errors: ValidationErrors = {};
+  for (const issue of result.error.issues) {
+    const field = issue.path[0];
+    if (
+      (field === "amount" || field === "rate" || field === "tenure") &&
+      !errors[field]
+    ) {
+      errors[field] = issue.message;
     }
-  } else {
-    if (!Number.isFinite(tenureValue) || tenureValue <= 0 || tenureValue > 30) {
-      errors.tenure = "Enter tenure between 0.5 and 30 years.";
-    }
   }
-  return errors;
+
+  return { data: null, errors };
 }
 
 export default function LoanEmiCalculator() {
@@ -47,22 +117,16 @@ export default function LoanEmiCalculator() {
   const [tenureInput, setTenureInput] = useState("36");
   const [tenureUnit, setTenureUnit] = useState<TenureUnit>("months");
 
-  const amount = Number(amountInput);
-  const rate = Number(rateInput);
-  const tenureRaw = Number(tenureInput);
-
-  const errors = useMemo(
-    () => validateInputs(amount, rate, tenureRaw, tenureUnit),
-    [amount, rate, tenureRaw, tenureUnit]
+  const { data: validInput, errors } = useMemo(
+    () => parseLoanInputs(amountInput, rateInput, tenureInput, tenureUnit),
+    [amountInput, rateInput, tenureInput, tenureUnit]
   );
 
-  const isValid = Object.keys(errors).length === 0;
-
   const breakdown = useMemo(() => {
-    if (!isValid) return null;
+    if (!validInput) return null;
 
-    const months =
-      tenureUnit === "months" ? tenureRaw : Math.round(tenureRaw * 12);
+    const { amount, rate, tenure, tenureUnit: unit } = validInput;
+    const months = unit === "months" ? tenure : Math.round(tenure * 12);
     const monthlyRate = rate / 12 / 100;
 
     let emi = 0;
@@ -80,6 +144,7 @@ export default function LoanEmiCalculator() {
     const interestShare = 100 - principalShare;
 
     return {
+      principal: amount,
       months,
       emi,
       totalInterest,
@@ -87,7 +152,24 @@ export default function LoanEmiCalculator() {
       principalShare,
       interestShare,
     };
-  }, [isValid, amount, rate, tenureRaw, tenureUnit]);
+  }, [validInput]);
+
+  const handleTenureUnitChange = (nextUnit: TenureUnit) => {
+    if (nextUnit === tenureUnit) return;
+
+    const currentTenure = Number(tenureInput);
+    if (Number.isFinite(currentTenure) && currentTenure > 0) {
+      if (nextUnit === "years") {
+        const convertedYears = Number((currentTenure / 12).toFixed(1));
+        setTenureInput(String(Math.min(30, Math.max(0.5, convertedYears))));
+      } else {
+        const convertedMonths = Math.round(currentTenure * 12);
+        setTenureInput(String(Math.min(360, Math.max(1, convertedMonths))));
+      }
+    }
+
+    setTenureUnit(nextUnit);
+  };
 
   const handleReset = () => {
     setAmountInput("500000");
@@ -96,10 +178,11 @@ export default function LoanEmiCalculator() {
     setTenureUnit("months");
   };
 
+  const numericAmount = Number(amountInput);
+
   return (
     <section className="min-h-screen bg-white px-4 py-12 font-sans text-slate-700 antialiased sm:px-6 lg:px-8">
       <div className="mx-auto max-w-4xl">
-        {/* Centered Header matching Credit Samadhaan hero section */}
         <div className="mb-10 text-center">
           <p className="text-xs font-bold uppercase tracking-widest text-emerald-600">
             PLAN YOUR REPAYMENT
@@ -107,10 +190,8 @@ export default function LoanEmiCalculator() {
           <h1 className="mt-2 text-3xl font-extrabold tracking-tight text-blue-950 sm:text-4xl">
             Smart Loan EMI Calculator
           </h1>
-         
         </div>
 
-        {/* Main Card */}
         <div className="overflow-hidden rounded-3xl border border-slate-200/80 bg-white shadow-sm">
           <div className="grid lg:grid-cols-12">
             {/* Left Column: Inputs */}
@@ -128,7 +209,6 @@ export default function LoanEmiCalculator() {
                 </button>
               </div>
 
-              {/* 01 Loan Amount */}
               <div>
                 <div className="mb-2 flex items-center gap-3">
                   <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-50 text-xs font-bold text-emerald-600">
@@ -167,7 +247,7 @@ export default function LoanEmiCalculator() {
                         type="button"
                         onClick={() => setAmountInput(String(preset))}
                         className={`rounded-full px-3 py-1 text-xs font-medium transition ${
-                          amount === preset
+                          numericAmount === preset
                             ? "bg-emerald-600 text-white"
                             : "bg-slate-100 text-slate-600 hover:bg-emerald-50 hover:text-emerald-700"
                         }`}
@@ -179,7 +259,6 @@ export default function LoanEmiCalculator() {
                 )}
               </div>
 
-              {/* 02 Interest Rate */}
               <div>
                 <div className="mb-2 flex items-center gap-3">
                   <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-50 text-xs font-bold text-emerald-600">
@@ -213,7 +292,6 @@ export default function LoanEmiCalculator() {
                 )}
               </div>
 
-              {/* 03 Tenure */}
               <div>
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-3">
@@ -228,13 +306,12 @@ export default function LoanEmiCalculator() {
                     </label>
                   </div>
 
-                  {/* Pill Toggle matching top navbar CTAs */}
                   <div className="inline-flex rounded-full border border-slate-200 bg-slate-50 p-0.5 text-xs">
                     {(["months", "years"] as const).map((unit) => (
                       <button
                         key={unit}
                         type="button"
-                        onClick={() => setTenureUnit(unit)}
+                        onClick={() => handleTenureUnitChange(unit)}
                         className={`rounded-full px-3.5 py-1 font-semibold capitalize transition ${
                           tenureUnit === unit
                             ? "bg-emerald-600 text-white shadow-xs"
@@ -269,7 +346,7 @@ export default function LoanEmiCalculator() {
               </div>
             </div>
 
-            {/* Right Column: Deep Green Summary Card (matching bottom banner card in screenshot) */}
+            {/* Right Column: Summary */}
             <div className="flex flex-col justify-between bg-emerald-800 p-6 text-white sm:p-8 lg:col-span-5">
               {breakdown ? (
                 <>
@@ -289,7 +366,7 @@ export default function LoanEmiCalculator() {
                     <div className="flex items-center justify-between">
                       <span className="text-emerald-100">Principal Amount</span>
                       <span className="font-semibold text-white">
-                        {formatINR(amount)}
+                        {formatINR(breakdown.principal)}
                       </span>
                     </div>
                     <div className="flex items-center justify-between">
